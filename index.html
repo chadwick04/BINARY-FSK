@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FSK Audio Transmitter</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --panel: #111827;
+      --card: #1f2937;
+      --text: #f8fafc;
+      --muted: #cbd5e1;
+      --accent: #22c55e;
+      --danger: #ef4444;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: linear-gradient(180deg, #0f172a, #111827);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 18px;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    .panel {
+      background: rgba(17, 24, 39, .96);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: 0 12px 35px rgba(0,0,0,.18);
+    }
+    h1 { font-size: 1.55rem; margin: 0 0 8px; }
+    p { color: var(--muted); line-height: 1.5; }
+    label { display: block; margin: 16px 0 8px; font-weight: 700; }
+    textarea {
+      width: 100%; min-height: 130px; resize: vertical;
+      border-radius: 14px; border: 1px solid var(--border);
+      padding: 14px; font: inherit; font-size: 1rem;
+      background: #0b1220; color: var(--text);
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+    button {
+      min-height: 50px; border: 0; border-radius: 14px;
+      font: inherit; font-weight: 800; cursor: pointer;
+      padding: 12px 16px;
+    }
+    #sendBtn { background: var(--accent); color: #052e16; }
+    #stopBtn { background: var(--danger); color: white; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .stats {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 16px;
+    }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .stat small { color: var(--muted); display: block; margin-bottom: 4px; }
+    .stat strong { font-size: 1.08rem; word-break: break-word; }
+    .status {
+      margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border);
+      border-radius: 12px; background: #0b1220; color: var(--muted);
+    }
+    .preview {
+      margin-top: 14px; padding: 12px; border-radius: 12px; background: #020617;
+      border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: .88rem; overflow-wrap: anywhere; color: #e2e8f0;
+    }
+    .help { margin-top: 16px; font-size: .92rem; }
+    @media (max-width: 520px) {
+      .row, .stats { grid-template-columns: 1fr; }
+      body { padding: 12px; }
+      .panel { padding: 15px; border-radius: 15px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="panel">
+      <h1>FSK Audio Transmitter</h1>
+      <p>Type any message, then press <b>Send Audio</b>. Your phone speaker sends the message using two frequencies: <b>1200 Hz = 0</b> and <b>1800 Hz = 1</b>.</p>
+
+      <label for="message">Message to send</label>
+      <textarea id="message" maxlength="220" placeholder="Example: HELLO SIR, THIS IS DATA COMMUNICATION"></textarea>
+
+      <div class="row">
+        <button id="sendBtn" type="button">Send Audio</button>
+        <button id="stopBtn" type="button" disabled>Stop</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><small>UTF-8 bytes</small><strong id="byteCount">0 / 220</strong></div>
+        <div class="stat"><small>Estimated transmit time</small><strong id="duration">0.0 s</strong></div>
+        <div class="stat"><small>FSK 0</small><strong>1200 Hz</strong></div>
+        <div class="stat"><small>FSK 1</small><strong>1800 Hz</strong></div>
+      </div>
+
+      <div class="status" id="status">Ready. On the laptop, click Start Listening first.</div>
+      <div class="preview" id="preview">Bit preview will appear here.</div>
+
+      <p class="help"><b>Demo order:</b> 1) Start Listening on laptop. 2) Put phone about 20–80 cm from laptop microphone. 3) Turn phone volume up clearly. 4) Press Send Audio. 5) Wait until this page says Finished. 6) On laptop press Stop &amp; Decode.</p>
+    </section>
+  </main>
+
+  <script>
+    const F0 = 1200;
+    const F1 = 1800;
+    const SYMBOL = 0.080;
+    const PREAMBLE = Array.from({length: 32}, (_, i) => i % 2 === 0 ? 1 : 0);
+    const SYNC = [1,1,0,1,0,0,1,1,1,0,0,1,0,1,1,0];
+    const MAX_BYTES = 220;
+
+    const messageEl = document.getElementById('message');
+    const sendBtn = document.getElementById('sendBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const statusEl = document.getElementById('status');
+    const previewEl = document.getElementById('preview');
+    const byteCountEl = document.getElementById('byteCount');
+    const durationEl = document.getElementById('duration');
+
+    let audioCtx = null;
+    let sourceNode = null;
+
+    function crc16Ccitt(bytes) {
+      let crc = 0xFFFF;
+      for (const byte of bytes) {
+        crc ^= (byte << 8);
+        for (let i = 0; i < 8; i++) {
+          crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF);
+        }
+      }
+      return crc;
+    }
+
+    function bytesToBits(bytes) {
+      const bits = [];
+      for (const b of bytes) {
+        for (let shift = 7; shift >= 0; shift--) bits.push((b >> shift) & 1);
+      }
+      return bits;
+    }
+
+    function buildPacket(text) {
+      const payload = new TextEncoder().encode(text);
+      if (payload.length === 0) throw new Error('Type a message first.');
+      if (payload.length > MAX_BYTES) throw new Error(`Message is too long. Maximum is ${MAX_BYTES} UTF-8 bytes.`);
+
+      const body = new Uint8Array(2 + payload.length);
+      body[0] = (payload.length >> 8) & 0xFF;
+      body[1] = payload.length & 0xFF;
+      body.set(payload, 2);
+      const crc = crc16Ccitt(body);
+      const frame = new Uint8Array(body.length + 2);
+      frame.set(body, 0);
+      frame[frame.length - 2] = (crc >> 8) & 0xFF;
+      frame[frame.length - 1] = crc & 0xFF;
+      return [...PREAMBLE, ...SYNC, ...bytesToBits(frame)];
+    }
+
+    function updateStats() {
+      const bytes = new TextEncoder().encode(messageEl.value).length;
+      byteCountEl.textContent = `${bytes} / ${MAX_BYTES}`;
+      byteCountEl.style.color = bytes > MAX_BYTES ? '#f87171' : '';
+      try {
+        if (bytes > 0 && bytes <= MAX_BYTES) {
+          const bits = buildPacket(messageEl.value);
+          const seconds = 0.30 + bits.length * SYMBOL + 0.25;
+          durationEl.textContent = `${seconds.toFixed(1)} s`;
+          previewEl.textContent = bits.slice(0, 160).join('') + (bits.length > 160 ? '…' : '');
+        } else {
+          durationEl.textContent = '0.0 s';
+          previewEl.textContent = 'Bit preview will appear here.';
+        }
+      } catch (_) {}
+    }
+
+    function makeWave(bits, sampleRate) {
+      const leadSamples = Math.round(0.30 * sampleRate);
+      const tailSamples = Math.round(0.25 * sampleRate);
+      const symbolSamples = Math.round(SYMBOL * sampleRate);
+      const rampSamples = Math.max(1, Math.round(0.004 * sampleRate));
+      const total = leadSamples + bits.length * symbolSamples + tailSamples;
+      const data = new Float32Array(total);
+      let phase = 0;
+      let pos = leadSamples;
+      const amplitude = 0.78;
+
+      for (const bit of bits) {
+        const f = bit ? F1 : F0;
+        const inc = 2 * Math.PI * f / sampleRate;
+        for (let n = 0; n < symbolSamples; n++) {
+          let env = 1;
+          if (n < rampSamples) env = 0.5 - 0.5 * Math.cos(Math.PI * n / rampSamples);
+          else if (n >= symbolSamples - rampSamples) {
+            const r = symbolSamples - 1 - n;
+            env = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, r) / rampSamples);
+          }
+          data[pos + n] = amplitude * Math.sin(phase) * env;
+          phase += inc;
+          if (phase > Math.PI * 2) phase -= Math.PI * 2;
+        }
+        pos += symbolSamples;
+      }
+      return data;
+    }
+
+    async function sendMessage() {
+      try {
+        const bits = buildPacket(messageEl.value);
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+        if (sourceNode) {
+          try { sourceNode.stop(); } catch (_) {}
+          sourceNode = null;
+        }
+
+        const data = makeWave(bits, audioCtx.sampleRate);
+        const buffer = audioCtx.createBuffer(1, data.length, audioCtx.sampleRate);
+        buffer.copyToChannel(data, 0);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(audioCtx.destination);
+        sourceNode = src;
+
+        sendBtn.disabled = true;
+        stopBtn.disabled = false;
+        messageEl.disabled = true;
+        const seconds = data.length / audioCtx.sampleRate;
+        statusEl.textContent = `Transmitting ${bits.length} bits… about ${seconds.toFixed(1)} seconds.`;
+
+        src.onended = () => {
+          if (sourceNode === src) sourceNode = null;
+          sendBtn.disabled = false;
+          stopBtn.disabled = true;
+          messageEl.disabled = false;
+          statusEl.textContent = 'Finished sending. Now press Stop & Decode on the laptop.';
+        };
+        src.start();
+      } catch (err) {
+        statusEl.textContent = err.message || String(err);
+      }
+    }
+
+    function stopSending() {
+      if (sourceNode) {
+        try { sourceNode.stop(); } catch (_) {}
+        sourceNode = null;
+      }
+      sendBtn.disabled = false;
+      stopBtn.disabled = true;
+      messageEl.disabled = false;
+      statusEl.textContent = 'Transmission stopped. The laptop packet will be incomplete; send it again.';
+    }
+
+    messageEl.addEventListener('input', updateStats);
+    sendBtn.addEventListener('click', sendMessage);
+    stopBtn.addEventListener('click', stopSending);
+    messageEl.value = 'HELLO SIR, THIS IS FSK DATA COMMUNICATION';
+    updateStats();
+  </script>
+</body>
+</html>
